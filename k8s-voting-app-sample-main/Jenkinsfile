@@ -1,0 +1,166 @@
+pipeline {
+    agent any
+     options {
+        skipDefaultCheckout(true)
+    }
+    environment {
+        DOCKERHUB_USER = "samcdac"
+        
+        // FIX: Enable BuildKit to solve the ${BUILDPLATFORM} error
+        DOCKER_BUILDKIT = '1'
+
+        // Semantic Versioning
+        MAJOR_VERSION = "v1"
+        MINOR_VERSION = "0"
+        IMAGE_TAG     = "${MAJOR_VERSION}.${MINOR_VERSION}.${BUILD_NUMBER}"
+
+        // Ensure Jenkins can find trivy
+        PATH = "/usr/local/bin:$PATH"
+    }
+
+    stages {
+
+        stage('Checkout GitHub Repo') {
+            steps {
+                checkout([
+                    $class: 'GitSCM',
+                    branches: [[name: '*/main']],
+                    userRemoteConfigs: [[
+                        url: 'https://github.com/Sambhaji2460/k8s-kind-voting-app.git',
+                        credentialsId: 'github-creds'
+                    ]]
+                ])
+            }
+        }
+
+        stage('SonarQube - Static Code Analysis') {
+            steps {
+                withSonarQubeEnv('sonarqube') {
+                    script {
+                        def scannerHome = tool(
+                            name: 'sonar-scanner',
+                            type: 'hudson.plugins.sonar.SonarRunnerInstallation'
+                        )
+
+                        sh """
+                          ${scannerHome}/bin/sonar-scanner \
+                            -Dsonar.projectKey=k8s-voting-app \
+                            -Dsonar.projectName=k8s-voting-app \
+                            -Dsonar.sources=. \
+                            -Dsonar.exclusions=**/node_modules/**,**/vendor/**,,**/trivy-reports/**
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('SonarQube Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Docker Login (Private Repo)') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-creds',
+                    usernameVariable: 'DOCKER_USER',
+                    passwordVariable: 'DOCKER_PASS'
+                )]) {
+                    sh 'echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin'
+                }
+            }
+        }
+
+        stage('Build Docker Images') {
+            steps {
+                script {
+                    apps = [
+                        [name: "vote",   path: "vote"],
+                        [name: "result", path: "result"],
+                        [name: "worker", path: "worker"]
+                    ]
+
+                    for (app in apps) {
+                        sh """
+                          docker build \
+                            -t ${DOCKERHUB_USER}/${app.name}:${IMAGE_TAG} \
+                            ${app.path}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Trivy Image Scan (HTML Report)') {
+            steps {
+                script {
+                    sh "mkdir -p trivy-reports trivy-templates"
+
+                    sh """
+                      if [ ! -f trivy-templates/html.tpl ]; then
+                        curl -L \
+                          https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl \
+                          -o trivy-templates/html.tpl
+                      fi
+                    """
+
+                    for (app in apps) {
+                        sh """
+                          trivy image \
+                            --format template \
+                            --template @trivy-templates/html.tpl \
+                            -o trivy-reports/${app.name}.html \
+                            ${DOCKERHUB_USER}/${app.name}:${IMAGE_TAG}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Publish Trivy Reports') {
+            steps {
+                publishHTML(target: [
+                    allowMissing: false,
+                    alwaysLinkToLastBuild: true,
+                    keepAll: true,
+                    reportDir: 'trivy-reports',
+                    reportFiles: 'vote.html,result.html,worker.html',
+                    reportName: 'Trivy Vulnerability Scan'
+                ])
+            }
+        }
+
+        stage('Manual Approval') {
+            steps {
+                input message: "Approve pushing images version ${IMAGE_TAG} to DockerHub? ... After carefully considering Sonar and Trivy reports",
+                      ok: 'Approve & Push'
+            }
+        }
+
+        stage('Push Images to DockerHub') {
+            steps {
+                script {
+                    for (app in apps) {
+                        sh "docker push ${DOCKERHUB_USER}/${app.name}:${IMAGE_TAG}"
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh "docker logout || true"
+        }
+        success {
+            echo "✅ Pipeline completed successfully"
+            echo "🚀 Docker Image Version: ${IMAGE_TAG}"
+        }
+        failure {
+            echo "❌ Pipeline failed"
+        }
+    }
+}
